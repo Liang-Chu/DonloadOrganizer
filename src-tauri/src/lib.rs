@@ -4,6 +4,7 @@ mod config;
 #[cfg(windows)]
 mod context_menu;
 mod db;
+mod logging;
 mod rules;
 mod scheduler;
 mod watcher;
@@ -15,36 +16,16 @@ use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    env_logger::init();
+    // Must come first: sets up file logging + a panic hook so any crash is
+    // recorded, even for a transient second instance that exits early.
+    logging::init();
 
     let app_config = config::load_config();
-    let database =
-        db::Database::new().expect("Failed to initialize database");
+    let config_arc = Arc::new(Mutex::new(app_config));
 
-    let config_arc = Arc::new(Mutex::new(app_config.clone()));
-    let db_arc = Arc::new(database);
-
-    let mut file_watcher = watcher::FileWatcher::new();
-    // Start watching folders on launch
-    if let Err(e) = file_watcher.start(&app_config, db_arc.clone(), config_arc.clone()) {
-        log::warn!("Failed to start file watcher on launch: {}", e);
-    }
-
-    // Run initial scan for files added while app was closed
-    scheduler::scan_existing_files(&app_config, &db_arc);
-
-    let state = AppState {
-        config: config_arc.clone(),
-        db: db_arc.clone(),
-        watcher: Arc::new(Mutex::new(file_watcher)),
-        scan_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    };
-
-    let tray_config = config_arc.clone();
-    let cli_config = config_arc.clone();
+    // Only the single-instance plugin callback (which runs in the PRIMARY
+    // instance) needs a config handle before `.setup()`.
     let single_instance_config = config_arc.clone();
-    let scheduler_config = config_arc.clone();
-    let scheduler_db = db_arc.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -55,7 +36,9 @@ pub fn run() {
             None,
         ))
         .plugin(tauri_plugin_single_instance::init(move |app, args, _cwd| {
-            // A second instance was launched — handle its args here
+            // A second instance was launched — handle its args here. This runs
+            // in the ALREADY-RUNNING instance; the new process forwards its
+            // args and then exits (see the note in `.setup()` below).
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.show();
                 let _ = w.unminimize();
@@ -72,25 +55,33 @@ pub fn run() {
                     std::thread::spawn(move || {
                         let path = std::path::PathBuf::from(&folder_path);
                         if path.exists() {
-                            let mut config = cfg.lock().unwrap();
-                            let already_exists = config.folders.iter().any(|f| f.path == path);
-                            let folder_id = if already_exists {
-                                config.folders.iter().find(|f| f.path == path).unwrap().id.clone()
-                            } else {
-                                let folder = config::WatchedFolder {
-                                    id: uuid::Uuid::new_v4().to_string(),
-                                    path,
-                                    enabled: true,
-                                    rules: Vec::new(),
-                                    whitelist: Vec::new(),
-                                    watch_subdirectories: false,
+                            let folder_id = {
+                                let mut config = match cfg.lock() {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        log::error!("Config lock poisoned in single-instance handler: {}", e);
+                                        return;
+                                    }
                                 };
-                                let id = folder.id.clone();
-                                config.folders.push(folder);
-                                let _ = config::save_config(&config);
-                                id
+                                let existing = config.folders.iter().find(|f| f.path == path).map(|f| f.id.clone());
+                                match existing {
+                                    Some(id) => id,
+                                    None => {
+                                        let folder = config::WatchedFolder {
+                                            id: uuid::Uuid::new_v4().to_string(),
+                                            path,
+                                            enabled: true,
+                                            rules: Vec::new(),
+                                            whitelist: Vec::new(),
+                                            watch_subdirectories: false,
+                                        };
+                                        let id = folder.id.clone();
+                                        config.folders.push(folder);
+                                        let _ = config::save_config(&config);
+                                        id
+                                    }
+                                }
                             };
-                            drop(config);
                             std::thread::sleep(std::time::Duration::from_millis(500));
                             let _ = app_handle.emit("navigate-to-folder", &folder_id);
                         }
@@ -98,7 +89,6 @@ pub fn run() {
                 }
             }
         }))
-        .manage(state)
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
             commands::save_config_cmd,
@@ -148,10 +138,37 @@ pub fn run() {
             commands::get_db_path,
         ])
         .setup(move |app| {
+            // ── PRIMARY-INSTANCE-ONLY INITIALISATION ──
+            // A duplicate instance (e.g. launched by the Explorer context menu
+            // while the app is already running) forwards its args and exits
+            // inside the single-instance plugin's own setup, which runs BEFORE
+            // this closure. So everything below runs in exactly one process —
+            // no second DB connection, no second watcher, no double file scan.
+            let startup_cfg = { config_arc.lock().unwrap().clone() };
+
+            let database = db::Database::new().expect("Failed to initialize database");
+            let db_arc = Arc::new(database);
+
+            let mut file_watcher = watcher::FileWatcher::new();
+            if let Err(e) = file_watcher.start(&startup_cfg, db_arc.clone(), config_arc.clone()) {
+                log::warn!("Failed to start file watcher on launch: {}", e);
+            }
+
+            // Initial scan for files added while the app was closed.
+            scheduler::scan_existing_files(&startup_cfg, &db_arc);
+
+            let state = AppState {
+                config: config_arc.clone(),
+                db: db_arc.clone(),
+                watcher: Arc::new(Mutex::new(file_watcher)),
+                scan_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+            let _ = app.manage(state);
+
             // ── Start periodic scheduler (maintenance + process due actions + daily scan) ──
             {
-                let scheduler_config = scheduler_config.clone();
-                let scheduler_db = scheduler_db.clone();
+                let scheduler_config = config_arc.clone();
+                let scheduler_db = db_arc.clone();
                 let app_handle = app.handle().clone();
                 std::thread::spawn(move || {
                     let mut last_full_scan_day: Option<u32> = None;
@@ -220,7 +237,7 @@ pub fn run() {
             {
                 use tauri_plugin_autostart::ManagerExt;
                 let autostart = app.autolaunch();
-                let start_with_os = cli_config.lock().map(|c| c.settings.start_with_os).unwrap_or(true);
+                let start_with_os = config_arc.lock().map(|c| c.settings.start_with_os).unwrap_or(true);
                 if start_with_os {
                     let _ = autostart.enable();
                 } else {
@@ -233,7 +250,7 @@ pub fn run() {
             // NSIS hook, and updates must not override the user's choice).
             #[cfg(windows)]
             {
-                let (enabled, prompted) = cli_config
+                let (enabled, prompted) = config_arc
                     .lock()
                     .map(|c| (c.settings.context_menu_enabled, c.settings.context_menu_prompted))
                     .unwrap_or((true, false));
@@ -290,7 +307,7 @@ pub fn run() {
                 .build(app)?;
 
             // ── Minimize-to-tray: intercept window close ──
-            let cfg_for_close = tray_config.clone();
+            let cfg_for_close = config_arc.clone();
             if let Some(window) = app.get_webview_window("main") {
                 let win_handle = window.clone();
                 window.on_window_event(move |event| {
@@ -306,12 +323,12 @@ pub fn run() {
                 });
             }
 
-            // ── Handle --watch-folder CLI argument ──
+            // ── Handle --watch-folder CLI argument (this instance launched via context menu) ──
             let args: Vec<String> = std::env::args().collect();
             if let Some(pos) = args.iter().position(|a| a == "--watch-folder") {
                 if let Some(folder_path) = args.get(pos + 1) {
                     let folder_path = folder_path.clone();
-                    let cfg = cli_config.clone();
+                    let cfg = config_arc.clone();
                     let app_handle = app.handle().clone();
 
                     // Show window immediately when launched via context menu
@@ -325,25 +342,33 @@ pub fn run() {
                     std::thread::spawn(move || {
                         let path = std::path::PathBuf::from(&folder_path);
                         if path.exists() {
-                            let mut config = cfg.lock().unwrap();
-                            let already_exists = config.folders.iter().any(|f| f.path == path);
-                            let folder_id = if already_exists {
-                                config.folders.iter().find(|f| f.path == path).unwrap().id.clone()
-                            } else {
-                                let folder = config::WatchedFolder {
-                                    id: uuid::Uuid::new_v4().to_string(),
-                                    path,
-                                    enabled: true,
-                                    rules: Vec::new(),
-                                    whitelist: Vec::new(),
-                                    watch_subdirectories: false,
+                            let folder_id = {
+                                let mut config = match cfg.lock() {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        log::error!("Config lock poisoned in --watch-folder handler: {}", e);
+                                        return;
+                                    }
                                 };
-                                let id = folder.id.clone();
-                                config.folders.push(folder);
-                                let _ = config::save_config(&config);
-                                id
+                                let existing = config.folders.iter().find(|f| f.path == path).map(|f| f.id.clone());
+                                match existing {
+                                    Some(id) => id,
+                                    None => {
+                                        let folder = config::WatchedFolder {
+                                            id: uuid::Uuid::new_v4().to_string(),
+                                            path,
+                                            enabled: true,
+                                            rules: Vec::new(),
+                                            whitelist: Vec::new(),
+                                            watch_subdirectories: false,
+                                        };
+                                        let id = folder.id.clone();
+                                        config.folders.push(folder);
+                                        let _ = config::save_config(&config);
+                                        id
+                                    }
+                                }
                             };
-                            drop(config);
 
                             // Wait for frontend to be ready, then emit navigation event
                             std::thread::sleep(std::time::Duration::from_millis(1500));

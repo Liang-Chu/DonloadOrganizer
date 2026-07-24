@@ -3,10 +3,17 @@ use std::fs;
 use std::path::PathBuf;
 
 /// Get the app data directory: %APPDATA%/folder-organizer/
+///
+/// Honors the `FOLDER_ORGANIZER_DATA_DIR` environment variable when set, which
+/// is handy for portable installs, support, and isolated testing. When unset
+/// (the default) it uses the per-user roaming app data directory.
 pub fn app_data_dir() -> PathBuf {
-    let dir = dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("folder-organizer");
+    let dir = match std::env::var_os("FOLDER_ORGANIZER_DATA_DIR") {
+        Some(custom) if !custom.is_empty() => PathBuf::from(custom),
+        _ => dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("folder-organizer"),
+    };
     fs::create_dir_all(&dir).ok();
     dir
 }

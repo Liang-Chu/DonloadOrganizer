@@ -11,6 +11,10 @@ impl Database {
     pub fn new() -> Result<Self> {
         let db_path = app_data_dir().join("data.db");
         let conn = Connection::open(db_path)?;
+        // Wait (instead of instantly failing with SQLITE_BUSY) if another
+        // handle briefly holds the lock — e.g. a transient second instance,
+        // a backup tool, or antivirus scanning the file.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let db = Self {
             conn: Mutex::new(conn),
         };
